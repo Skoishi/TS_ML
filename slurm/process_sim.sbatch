@@ -8,13 +8,15 @@
 #SBATCH --output=logs/sim_%A_%a.out
 #SBATCH --error=logs/sim_%A_%a.err
 
-set -euo pipefail
-
-cd /fs/ess/PAS2608/alisa/rno_g/TS_ML
+# set -euo pipefail
 
 set +u
-source /users/PCON0003/anozdrina/venvs/py312-env/bin/activate
+source ~/.bashrc
 set -u
+
+cd /users/PAS2608/youwei/RNO_G/Deep_learning_RNOG/TS_ML
+
+workon ts_ml
 
 SIM_LIST=${SIM_LIST:-slurm/lists/nc_cr_proxy_nur.txt}
 SIM_FILES_PER_TASK=${SIM_FILES_PER_TASK:-1}
@@ -34,6 +36,6 @@ while IFS= read -r SIM_FILE; do
   fi
   echo "Processing simulation file ${SIM_FILE}"
   python scripts/build_ml_run_h5.py \
-    --config configs/build_ml_sim.example.yaml \
+    --config configs/my_config_sim.yaml \
     --input-file "${SIM_FILE}"
 done <<< "${SIM_FILES}"
