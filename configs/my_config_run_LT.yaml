@@ -5,7 +5,7 @@ year: 2022
 runs: [1, 2, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164]
 
 input_dir: /fs/ess/PAS2608/rnog/data/full/root
-output_dir: /users/PAS2608/youwei/RNO_G/Deep_learning_RNOG/TS_ML/ml_dataset/data/station23_2022_LT
+output_dir: /users/PAS2608/youwei/RNO_G/Deep_learning_RNOG/TS_ML/ml_dataset/data/station23_2022_LT_upsample_bandpass
 
 # Current training assumption: station 23 2022 data are noise/background.
 # Simulation shards should use label: 1 and source_type: simulation.
@@ -34,9 +34,9 @@ preprocessor:
   apply_glitch_detection: true
   apply_cable_delay: true
   apply_hw_phase_removal: false
-  apply_upsampling: false
+  apply_upsampling: true
   apply_cw_removal: true
-  apply_bandpass: false
+  apply_bandpass: true
 
 # The older standard RNOG example processing can be added on top, but it
 # upsamples to 5 GHz and may change trace length.

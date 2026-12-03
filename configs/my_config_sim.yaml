@@ -3,8 +3,8 @@
 station: 23
 
 input_files:
-  - /fs/ess/PAS2608/alisa/rno_g/deepCRsearch/data/nc_cr_proxy_full_set/lgE*/*.nur
-output_dir: /users/PAS2608/youwei/RNO_G/Deep_learning_RNOG/TS_ML/ml_dataset/sim/nc_cr_proxy_full_set
+  - /fs/ess/PAS2608/rnog_simulation/1_station_sim_v2/station_11_2026_July/nu_all_ccnc/*.nur
+output_dir: /users/PAS2608/youwei/RNO_G/Deep_learning_RNOG/TS_ML/ml_dataset/sim/nc_cr_proxy_full_set_v2_cw
 output_prefix: station23_sim
 
 # Current training assumption: simulations are signal.
@@ -30,7 +30,7 @@ preprocessor:
   apply_cable_delay: true
   apply_hw_phase_removal: false
   apply_upsampling: false
-  apply_cw_removal: false
+  apply_cw_removal: true
   apply_bandpass: false
 
 apply_standard_processing: false

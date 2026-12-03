@@ -38,6 +38,7 @@ import argparse
 import datetime as dt
 import glob
 import inspect
+import json
 import logging
 import os
 import subprocess
@@ -643,6 +644,7 @@ def read_calibrate_events(
     config: Mapping,
     sim_truth: Optional[Mapping[str, np.ndarray]] = None,
     allowed_trigger_types: Optional[Iterable[int]] = None,
+    allowed_event_numbers: Optional[Iterable[int]] = None,
 ) -> Iterator[Dict[str, object]]:
     """Yield processed ML records for one run."""
     provider = init_provider(input_files, det, config)
@@ -652,12 +654,23 @@ def read_calibrate_events(
         if allowed_trigger_types is None
         else {int(trigger_type) for trigger_type in allowed_trigger_types}
     )
+    allowed_event_numbers = (
+        None
+        if allowed_event_numbers is None
+        else {int(event_number) for event_number in allowed_event_numbers}
+    )
     reco3d = None
     reco_resampler = None
     reco_init_attempted = not get_reco3d_config(config).get("enabled", False)
     try:
         for source_event_index, event in enumerate(provider.run()):
             try:
+                if (
+                    allowed_event_numbers is not None
+                    and int(event.get_id()) not in allowed_event_numbers
+                ):
+                    yield {"_skip": True}
+                    continue
                 maybe_process_event(event, det, config)
                 station = event.get_station(station_id)
                 trigger_type = get_trigger_code(station)
@@ -947,12 +960,22 @@ def build_run(station: int, run: int, config: Mapping) -> None:
     }
     event_selection = config.get("event_selection", {}) or {}
     allowed_trigger_types = event_selection.get("trigger_types")
+    allowed_event_numbers = None
+    event_numbers_json = event_selection.get("event_numbers_json")
+    if event_numbers_json:
+        # JSON maps run number (as a string) -> list of event numbers to keep.
+        with open(Path(event_numbers_json).expanduser(), "r") as f:
+            event_numbers_by_run = json.load(f)
+        if str(run) not in event_numbers_by_run:
+            raise KeyError(f"run {run} not found in {event_numbers_json}")
+        allowed_event_numbers = event_numbers_by_run[str(run)]
     records = read_calibrate_events(
         input_files,
         station,
         det,
         config,
         allowed_trigger_types=allowed_trigger_types,
+        allowed_event_numbers=allowed_event_numbers,
     )
     read_count, written_count, skipped_count = write_hdf5(
         records,

@@ -1,4 +1,5 @@
 #!/bin/bash
+#SBATCH --export=NONE
 #SBATCH --job-name=rnog_ml_sim
 #SBATCH --account=PAS2608
 #SBATCH --partition=cpu
@@ -18,7 +19,7 @@ cd /users/PAS2608/youwei/RNO_G/Deep_learning_RNOG/TS_ML
 
 workon ts_ml
 
-SIM_LIST=${SIM_LIST:-slurm/lists/nc_cr_proxy_nur.txt}
+SIM_LIST=${SIM_LIST:-slurm/lists/nc_cr_proxy_nur_new_sim_full.txt}
 SIM_FILES_PER_TASK=${SIM_FILES_PER_TASK:-1}
 START_LINE=$((SLURM_ARRAY_TASK_ID * SIM_FILES_PER_TASK + 1))
 END_LINE=$((START_LINE + SIM_FILES_PER_TASK - 1))
@@ -35,6 +36,8 @@ while IFS= read -r SIM_FILE; do
     continue
   fi
   echo "Processing simulation file ${SIM_FILE}"
+  which python
+  python --version
   python scripts/build_ml_run_h5.py \
     --config configs/my_config_sim.yaml \
     --input-file "${SIM_FILE}"
