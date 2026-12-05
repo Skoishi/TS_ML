@@ -1,40 +1,12 @@
 #!/usr/bin/env python
-"""CNN M1: 4-channel phased-array waveform classifier (batch-job version of cnn_m1_pa4.ipynb).
+"""CNN M1: 4-channel phased-array waveform classifier.
 
-Stages
-------
-  cache  CPU only. Extract the PA channels from the HDF5 shards into a normalized float16
-         memmap, then write the pre-flight checks (noise level by class, example traces).
-  train  GPU. Train the CNN from the cache, evaluate on val/test, compare with the BDT, save.
-  all    cache, then train (default).
-
-Prerequisite: the BDT notebook must have written models/split_table.csv.gz, using the same
-data / sim directories, so the CNN sees exactly the same train/val/test events.
-
-Time window (noise-leakage test)
---------------------------------
-  --sample-start / --sample-end select which samples [start, end) of the 2048-sample trace the CNN
-  sees. The cache always stores the full trace, so changing the window needs NO cache rebuild.
-  In the simulation the pulse sits at ~500-700, so e.g.
-      --sample-start 0   --sample-end 500    noise only (pulse not visible)
-      --sample-start 1000 --sample-end 2000  late window (weaker reflection pulse only)
-  If the classes can still be separated from such a window, the noise pattern differs between
-  data and simulation. Each window gets its own default output dir (<out-dir>_w<start>-<end>).
-  Polarity is NOT randomized: the CNN is polarity-aware. Time-shift augmentation is applied
-  inside the selected window only (so no pulse can leak in from outside the window).
-
-Examples
---------
-  python train_cnn_m1.py --stage cache
-  python train_cnn_m1.py --stage train                                   # full trace
-  python train_cnn_m1.py --stage train --sample-start 0 --sample-end 500 # noise-only test
-  python train_cnn_m1.py --stage train --resume        # continue after a time-out
-  python train_cnn_m1.py --stage preflight --sample-start 0 --sample-end 500  # example plots of the window the CNN sees
-  python train_cnn_m1.py --stage all --debug           # fast end-to-end check
+Supports combining LT data (source_type=0) and Forced Trigger data (source_type=2)
+as noise (label=0), trained on the signal region [500, 1000) by default, with
+post-training diagnostic plots comparing signal [500, 1000) vs noise [0, 500) windows.
 """
 import os
 
-# Must be set before numpy is imported: avoid thread oversubscription in workers.
 for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
     os.environ[_v] = "1"
 
@@ -42,7 +14,6 @@ import argparse
 import hashlib
 import json
 import multiprocessing as mp
-import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
@@ -58,7 +29,7 @@ from sklearn.metrics import roc_auc_score, roc_curve
 
 DEFAULT_ROOT = "/users/PAS2608/youwei/RNO_G/Deep_learning_RNOG/TS_ML"
 N_SAMPLES = 2048
-READ_BLOCK = 4096          # events per read call inside a cache worker (bounds memory)
+READ_BLOCK = 4096
 
 
 def log(*a):
@@ -70,11 +41,12 @@ def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--stage", choices=["cache", "preflight", "train", "all"], default="all")
     p.add_argument("--root", type=Path, default=Path(DEFAULT_ROOT))
-    p.add_argument("--data-dir", type=Path, default=None, help="default: <root>/ml_dataset/data/station23_2022_LT")
-    p.add_argument("--sim-dir", type=Path, default=None, help="default: <root>/ml_dataset/sim/nc_cr_proxy_full_set")
-    p.add_argument("--model-dir", type=Path, default=None, help="default: <root>/models (holds split_table.csv.gz)")
-    p.add_argument("--cache-dir", type=Path, default=None, help="default: <root>/ml_dataset/cache/pa4")
-    p.add_argument("--out-dir", type=Path, default=None, help="default: <model-dir>/cnn_m1")
+    p.add_argument("--data-dir", type=Path, default=None, help="LT data dir (default: <root>/ml_dataset/data/station23_2022_LT)")
+    p.add_argument("--ft-dir", type=Path, default=None, help="Optional forced-trigger data dir to include as noise (label=0)")
+    p.add_argument("--sim-dir", type=Path, default=None, help="Sim dir (default: <root>/ml_dataset/sim/nc_cr_proxy_full_set_new_with_cwfilter)")
+    p.add_argument("--model-dir", type=Path, default=None, help="default: <root>/models_newsim_filtered (holds split_table.csv.gz)")
+    p.add_argument("--cache-dir", type=Path, default=None, help="default: <root>/ml_dataset/cache/pa4_newsim3")
+    p.add_argument("--out-dir", type=Path, default=None, help="default: <model-dir>/cnn_m1_new4")
     p.add_argument("--channels", type=int, nargs="+", default=[0, 1, 2, 3], help="PA_CHS in build_ml_run_h5.py")
     p.add_argument("--seed", type=int, default=23)
     p.add_argument("--batch-size", type=int, default=256)
@@ -83,8 +55,10 @@ def parse_args(argv=None):
     p.add_argument("--weight-decay", type=float, default=1e-2)
     p.add_argument("--patience", type=int, default=8)
     p.add_argument("--dropout", type=float, default=0.3)
-    p.add_argument("--sample-start", type=int, default=0, help="first sample (inclusive) of the window fed to the CNN")
-    p.add_argument("--sample-end", type=int, default=N_SAMPLES, help="last sample (exclusive) of the window fed to the CNN")
+    p.add_argument("--sample-start", type=int, default=500, help="first sample (inclusive) of training/signal window")
+    p.add_argument("--sample-end", type=int, default=1000, help="last sample (exclusive) of training/signal window")
+    p.add_argument("--noise-start", type=int, default=0, help="first sample (inclusive) of noise-only diagnostic window")
+    p.add_argument("--noise-end", type=int, default=500, help="last sample (exclusive) of noise-only diagnostic window")
     p.add_argument("--max-shift", type=int, default=100,
                    help="augmentation: joint circular time shift inside the window, +- samples (0 = off)")
     p.add_argument("--amp-jitter", type=float, default=0.05, help="augmentation: joint gain jitter, +- fraction")
@@ -94,13 +68,15 @@ def parse_args(argv=None):
     p.add_argument("--rebuild-cache", action="store_true")
     p.add_argument("--resume", action="store_true", help="continue from <out-dir>/last.pt if it exists")
     p.add_argument("--debug", action="store_true", help="small subset, 3 epochs, separate cache/out dirs")
-    p.add_argument("--debug-n", type=int, default=5000, help="events per (split, label) in a debug run")
+    p.add_argument("--debug-n", type=int, default=5000, help="events per (split, source_type) in a debug run")
     a = p.parse_args(argv)
 
-    if not (0 <= a.sample_start < a.sample_end <= N_SAMPLES):
-        p.error(f"need 0 <= --sample-start < --sample-end <= {N_SAMPLES}, got {a.sample_start}, {a.sample_end}")
-    if a.sample_end - a.sample_start < 64:
-        p.error("window must be at least 64 samples long (the CNN downsamples by 16)")
+    for name, s, e in [("signal", a.sample_start, a.sample_end), ("noise", a.noise_start, a.noise_end)]:
+        if not (0 <= s < e <= N_SAMPLES):
+            p.error(f"need 0 <= {name}-start < {name}-end <= {N_SAMPLES}, got {s}, {e}")
+        if e - s < 64:
+            p.error(f"{name} window must be at least 64 samples long")
+
     a.full_window = (a.sample_start == 0 and a.sample_end == N_SAMPLES)
     user_out_dir = a.out_dir is not None
 
@@ -115,8 +91,12 @@ def parse_args(argv=None):
         a.num_workers = min(max(a.n_cpus - 1, 0), 12)
     if a.cache_workers is None:
         a.cache_workers = max(min(a.n_cpus, 16), 1)
-    if not user_out_dir and not a.full_window:
-        a.out_dir = a.out_dir.with_name(f"{a.out_dir.name}_w{a.sample_start}-{a.sample_end}")
+    if not user_out_dir:
+        suffix = f"_w{a.sample_start}-{a.sample_end}" if not a.full_window else ""
+        if a.ft_dir is not None:
+            suffix += "_LT_FT"
+        if suffix:
+            a.out_dir = a.out_dir.with_name(f"{a.out_dir.name}{suffix}")
     if a.debug:
         a.epochs = min(a.epochs, 3)
         a.cache_dir = a.cache_dir.with_name(a.cache_dir.name + "_debug")
@@ -125,28 +105,74 @@ def parse_args(argv=None):
 
 
 # ====================================================================== events / splits
+def _discover_ft_events(ft_dir, seed):
+    """Scan forced-trigger HDF5 shards and split by file into train/val/test (70/15/15)."""
+    files = sorted(list(ft_dir.glob("*.h5")) + list(ft_dir.glob("*.hdf5")))
+    if not files:
+        raise FileNotFoundError(f"No .h5/.hdf5 files found in --ft-dir {ft_dir}")
+
+    rng = np.random.default_rng(seed)
+    order = rng.permutation(len(files))
+    n = len(files)
+    if n >= 3:
+        n_tr = max(1, int(round(0.70 * n)))
+        n_va = max(1, int(round(0.15 * n)))
+        if n_tr + n_va >= n:
+            n_tr = max(1, n - 2)
+            n_va = 1
+        splits = {files[i]: "train" for i in order[:n_tr]}
+        splits.update({files[i]: "val" for i in order[n_tr:n_tr + n_va]})
+        splits.update({files[i]: "test" for i in order[n_tr + n_va:]})
+    else:
+        splits = {f: "train" for f in files}
+
+    rows = []
+    for f in files:
+        with h5py.File(f, "r") as h5:
+            n_ev = int(h5["waveforms"].shape[0])
+        rows.append(pd.DataFrame({
+            "file": f.name,
+            "event_index": np.arange(n_ev, dtype=np.int64),
+            "source_type": np.int64(2),
+            "label": np.int64(0),
+            "split": splits[f],
+            "path": str(f),
+        }))
+    return pd.concat(rows, ignore_index=True)
+
+
 def load_split_table(a):
     if not a.split_table.exists():
         raise FileNotFoundError(f"{a.split_table} not found. Run the BDT notebook first (it writes the split table).")
     st = pd.read_csv(a.split_table)
+    path_map = {0: str(a.data_dir), 1: str(a.sim_dir)}
+    if a.ft_dir is not None:
+        path_map[2] = str(a.ft_dir)
+    st["path"] = st["source_type"].map(path_map) + "/" + st["file"]
+
+    if a.ft_dir is not None and 2 not in set(st["source_type"].unique()):
+        ft_df = _discover_ft_events(a.ft_dir, a.seed)
+        log(f"added {len(ft_df):,} forced-trigger events from {a.ft_dir}")
+        st = pd.concat([st, ft_df], ignore_index=True)
+
     st = st.sort_values(["source_type", "file", "event_index"]).reset_index(drop=True)
     if a.debug:
-        st = st.groupby(["split", "label"], group_keys=False).head(a.debug_n).reset_index(drop=True)
-    st["path"] = st["source_type"].map({0: str(a.data_dir), 1: str(a.sim_dir)}) + "/" + st["file"]
+        st = st.groupby(["split", "source_type"], group_keys=False).head(a.debug_n).reset_index(drop=True)
     st["lgE"] = st["file"].str.extract(r"lgE(\d+(?:\.\d+)?)")[0].astype(float)
 
     missing = [p for p in st["path"].unique() if not Path(p).exists()]
     if missing:
-        raise FileNotFoundError(f"{len(missing)} shard files from the split table are missing, e.g. {missing[:3]}. "
-                                "--data-dir / --sim-dir must match the BDT notebook.")
+        raise FileNotFoundError(f"{len(missing)} shard files are missing, e.g. {missing[:3]}.")
     log(f"{len(st):,} events from {st['path'].nunique():,} files")
+    log("split x source_type (0=LT, 1=Sim, 2=FT):")
+    log(pd.crosstab(st["split"], st["source_type"]))
+    log("split x label (0=noise, 1=sim):")
     log(pd.crosstab(st["split"], st["label"]))
     return st
 
 
 # ====================================================================== PA-channel cache
 def read_pa(path, evt_idx, channels):
-    # Read selected events and channels from one shard; decompresses each needed chunk once.
     evt_idx = np.asarray(evt_idx)
     out = np.empty((len(evt_idx), len(channels), N_SAMPLES), np.float32)
     with h5py.File(path, "r") as h5:
@@ -156,7 +182,7 @@ def read_pa(path, evt_idx, channels):
         for b in np.unique(blocks):
             sel = np.flatnonzero(blocks == b)
             lo, hi = int(b) * chunk, min((int(b) + 1) * chunk, ds.shape[0])
-            blk = ds[lo:hi]                                    # [<=chunk, 24, 2048]
+            blk = ds[lo:hi]
             out[sel] = blk[evt_idx[sel] - lo][:, channels, :]
     return out
 
@@ -169,7 +195,7 @@ def estimate_scale(st, channels, n_files=4, n_events=256):
             break
         x = read_pa(path, g["event_index"].to_numpy()[:n_events], channels)
         chunks.append(np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0))
-    x = np.concatenate(chunks)                                 # [N, C, T]
+    x = np.concatenate(chunks)
     scale = np.empty(x.shape[1], np.float64)
     for c in range(x.shape[1]):
         v = x[:, c, :].ravel()
@@ -193,8 +219,6 @@ def _cache_one_file(task):
 
 
 def fingerprint(st, channels):
-    # Changes if the events, the shard paths (directory), the shard contents (size / mtime) or the
-    # channel list change, so a regenerated or moved dataset never silently reuses an old cache.
     h = hashlib.md5()
     h.update(pd.util.hash_pandas_object(st[["source_type", "path", "event_index"]], index=False).values.tobytes())
     stats = []
@@ -207,7 +231,6 @@ def fingerprint(st, channels):
 
 
 def cache_status(st, cache_dir, channels):
-    # Returns (wave_path, scale) if a valid cache exists for this split table and data, else None.
     wave_path, marker = cache_dir / "pa4_wave.npy", cache_dir / "cache_meta.json"
     if not (marker.exists() and wave_path.exists()):
         return None
@@ -259,23 +282,75 @@ def build_cache(st, a):
     return wave_path, scale
 
 
-# ====================================================================== pre-flight checks
+# ====================================================================== pre-flight & waveform plots
+def plot_sample_waveforms_with_regions(st, wave, a, out_path):
+    """Plot full 0-2048 waveforms for each available source_type with marked noise & signal regions."""
+    rng = np.random.default_rng(a.seed)
+    sources = [(0, "LT data (noise)"), (2, "Forced trigger (noise)"), (1, "Simulation (signal)")]
+    active = [(code, label) for code, label in sources if (st["source_type"] == code).any()]
+
+    fig, axes = plt.subplots(len(active), 3, figsize=(16, 3.6 * len(active)), sharex=True)
+    if len(active) == 1:
+        axes = axes[None, :]
+
+    x_axis = np.arange(N_SAMPLES)
+    for r_i, (src, name) in enumerate(active):
+        pool = st.index[(st["split"] == "test") & (st["source_type"] == src)].to_numpy()
+        if len(pool) < 3:
+            pool = st.index[st["source_type"] == src].to_numpy()
+        chosen = np.sort(rng.choice(pool, size=min(3, len(pool)), replace=False))
+        for k, ax in enumerate(axes[r_i]):
+            if k >= len(chosen):
+                ax.axis("off")
+                continue
+            ev = wave[chosen[k], :, :].astype(np.float32)
+            ax.axvspan(a.noise_start, a.noise_end, color="tab:blue", alpha=0.14,
+                       label=f"Noise region ({a.noise_start}-{a.noise_end})")
+            ax.axvspan(a.sample_start, a.sample_end, color="tab:orange", alpha=0.18,
+                       label=f"Signal / Train region ({a.sample_start}-{a.sample_end})")
+            for boundary in (a.noise_start, a.noise_end, a.sample_start, a.sample_end):
+                if 0 < boundary < N_SAMPLES:
+                    ax.axvline(boundary, color="k", ls="--", lw=0.9, alpha=0.6)
+            for c in range(ev.shape[0]):
+                ax.plot(x_axis, ev[c] + 12 * c, lw=0.65, label=f"ch{a.channels[c]}")
+            ax.set_title(f"{name} | row {chosen[k]}", fontsize=9)
+            ax.set_xlim(0, N_SAMPLES)
+            if k == 0:
+                ax.set_ylabel("norm. amplitude + offset")
+
+    for ax in axes[-1]:
+        ax.set_xlabel("sample index")
+    axes[0, 0].legend(fontsize=7, loc="upper right", ncol=2)
+    fig.suptitle(
+        f"Sample waveforms (full 0-{N_SAMPLES}) | Noise region [{a.noise_start}, {a.noise_end}) "
+        f"| Signal/Train region [{a.sample_start}, {a.sample_end})",
+        fontsize=11,
+    )
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=130)
+    plt.close(fig)
+
+
 def preflight(st, wave_path, a):
     a.out_dir.mkdir(parents=True, exist_ok=True)
     wave = np.load(wave_path, mmap_mode="r")
     log(f"cache: {wave.shape} {wave.dtype} {wave.nbytes / 1e9:.2f} GB")
 
-    for name, row in [("data", st[st["source_type"] == 0].iloc[0]), ("sim", st[st["source_type"] == 1].iloc[0])]:
+    for code, name in [(0, "data_LT"), (2, "data_FT"), (1, "sim")]:
+        sub = st[st["source_type"] == code]
+        if len(sub) == 0:
+            continue
+        row = sub.iloc[0]
         with h5py.File(row["path"], "r") as h5:
             dt = h5["trace_delta_t"][int(row["event_index"]), :][a.channels]
-        log(f"{name}: trace_delta_t (PA ch) = {np.round(dt, 4)} -> window = {dt[0] * N_SAMPLES:.1f} (same units as dt)")
+        log(f"{name}: trace_delta_t (PA ch) = {np.round(dt, 4)} -> window = {dt[0] * N_SAMPLES:.1f}")
 
     rng = np.random.default_rng(a.seed)
     rows = {}
     for lab in (0, 1):
         pool = st.index[(st["split"] == "train") & (st["label"] == lab)].to_numpy()
         rows[lab] = np.sort(rng.choice(pool, size=min(4000, len(pool)), replace=False))
-    t0, t1 = a.sample_start, a.sample_end         # the window the CNN actually sees
+    t0, t1 = a.sample_start, a.sample_end
     rms = {lab: np.sqrt((np.asarray(wave[r, :, t0:t1], dtype=np.float32) ** 2).mean(axis=2)) for lab, r in rows.items()}
 
     tab = pd.DataFrame({
@@ -287,27 +362,11 @@ def preflight(st, wave_path, a):
     log(f"\nper-event RMS in window [{t0}, {t1}) in units of the background noise scale:")
     log(tab.round(3).to_string(index=False))
     tab.to_csv(a.out_dir / "preflight_rms.csv", index=False)
-    if ((tab["median_ratio_sig/bkg"] < 0.8) | (tab["median_ratio_sig/bkg"] > 1.25)).any():
-        log("\nWARNING: median noise level differs by >20% between data and simulation. "
-            "The CNN can exploit this; consider matching the noise before trusting the result.")
 
-    fig, axes = plt.subplots(2, 3, figsize=(15, 6), sharex=True)
-    for r_i, (lab, name) in enumerate([(0, "background (data)"), (1, "signal (sim)")]):
-        for k, ax in enumerate(axes[r_i]):
-            ev = wave[rows[lab][k], :, t0:t1].astype(np.float32)
-            for c in range(ev.shape[0]):
-                ax.plot(np.arange(t0, t1), ev[c] + 12 * c, lw=0.7, label=f"ch{a.channels[c]}")
-            ax.set_title(f"{name}, cache row {rows[lab][k]}", fontsize=9)
-    for ax in axes[1]:
-        ax.set_xlabel("sample")
-    axes[0, 0].legend(fontsize=7, loc="upper right")
-    fig.suptitle(f"CNN input (normalized, before augmentation), window [{t0}, {t1})", fontsize=10)
-    fig.tight_layout()
-    fig.savefig(a.out_dir / "preflight_examples.png", dpi=120)
-    plt.close(fig)
+    plot_sample_waveforms_with_regions(st, wave, a, a.out_dir / "sample_waveforms_regions.png")
 
 
-# ====================================================================== metrics (no torch needed)
+# ====================================================================== metrics
 def sig_eff_at(y, s, target):
     fpr, tpr, thr = roc_curve(y, s)
     i = max(np.searchsorted(fpr, target, side="right") - 1, 0)
@@ -345,22 +404,19 @@ def train_stage(a, st, wave_path, scale):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_cuda = device.type == "cuda"
     log("device:", device, torch.cuda.get_device_name(0) if use_cuda else "")
-    if not use_cuda:
-        log("WARNING: no GPU found; training on CPU will be very slow.")
     a.out_dir.mkdir(parents=True, exist_ok=True)
 
     class PAWaveDataset(Dataset):
-        # Reads normalized PA waveforms from the float16 memmap cache.
         def __init__(self, path, rows, labels, t0, t1):
             self.path, self.rows, self.labels = str(path), np.asarray(rows), np.asarray(labels, np.float32)
-            self.t0, self.t1 = t0, t1                 # sample window [t0, t1)
+            self.t0, self.t1 = t0, t1
             self._mm = None
 
         def __len__(self):
             return len(self.rows)
 
         def __getitem__(self, i):
-            if self._mm is None:                      # opened lazily, once per worker process
+            if self._mm is None:
                 self._mm = np.load(self.path, mmap_mode="r")
             x = np.asarray(self._mm[self.rows[i], :, self.t0:self.t1], dtype=np.float32)
             return torch.from_numpy(x), torch.tensor(self.labels[i])
@@ -395,14 +451,12 @@ def train_stage(a, st, wave_path, scale):
             self.stages = nn.Sequential(*blocks)
             self.head = nn.Sequential(nn.Linear(2 * c_prev, 64), nn.GELU(), nn.Dropout(dropout), nn.Linear(64, 1))
 
-        def forward(self, x):                         # x: [B, C, T]
-            h = self.stages(self.stem(x))             # [B, 128, T/16]
+        def forward(self, x):
+            h = self.stages(self.stem(x))
             h = torch.cat([h.amax(dim=-1), h.mean(dim=-1)], dim=1)
-            return self.head(h).squeeze(1)            # logits
+            return self.head(h).squeeze(1)
 
     def augment(x):
-        # Joint (all-channel) time shift and gain jitter, done on the GPU. No polarity flip.
-        # The shift is circular inside the already-cropped window, so nothing from outside leaks in.
         B, C, T = x.shape
         if a.max_shift > 0:
             shift = torch.randint(-a.max_shift, a.max_shift + 1, (B,), device=x.device)
@@ -424,21 +478,25 @@ def train_stage(a, st, wave_path, scale):
     # ---------------------------------------------------------------- data
     split_idx = {s: st.index[st["split"] == s].to_numpy() for s in ("train", "val", "test")}
     n_win = a.sample_end - a.sample_start
-    log(f"input window: samples [{a.sample_start}, {a.sample_end}) = {n_win} samples | polarity flip: off | out dir: {a.out_dir}")
+    log(f"training window: samples [{a.sample_start}, {a.sample_end}) = {n_win} samples | out dir: {a.out_dir}")
     datasets = {s: PAWaveDataset(wave_path, idx, st.loc[idx, "label"].to_numpy(), a.sample_start, a.sample_end)
                 for s, idx in split_idx.items()}
     for s, d in datasets.items():
         if len(np.unique(d.labels)) < 2:
             raise ValueError(f"{s} split has fewer than two classes")
 
-    def make_loader(split, shuffle):
+    def make_loader(ds, shuffle):
         kw = dict(num_workers=a.num_workers, pin_memory=use_cuda, persistent_workers=a.num_workers > 0)
         if a.num_workers > 0:
             kw["prefetch_factor"] = 4
-        return DataLoader(datasets[split], batch_size=a.batch_size if shuffle else 4 * a.batch_size,
+        return DataLoader(ds, batch_size=a.batch_size if shuffle else 4 * a.batch_size,
                           shuffle=shuffle, drop_last=shuffle, **kw)
 
-    loaders = {"train": make_loader("train", True), "val": make_loader("val", False), "test": make_loader("test", False)}
+    loaders = {
+        "train": make_loader(datasets["train"], True),
+        "val": make_loader(datasets["val"], False),
+        "test": make_loader(datasets["test"], False),
+    }
 
     # ---------------------------------------------------------------- model / optimizer
     model = WaveCNN(in_ch=len(a.channels), dropout=a.dropout).to(device)
@@ -451,8 +509,6 @@ def train_stage(a, st, wave_path, scale):
     n_pos, n_neg = float((y_tr == 1).sum()), float((y_tr == 0).sum())
     w_pos, w_neg = len(y_tr) / (2 * n_pos), len(y_tr) / (2 * n_neg)
     use_sig_eff = (y_val == 0).sum() * a.target_bkg_eff >= 10
-    if not use_sig_eff:
-        log("val has <10 expected bkg events at the target efficiency -> early stopping on AUC only")
 
     # ---------------------------------------------------------------- resume
     ckpt_path = a.out_dir / "last.pt"
@@ -465,13 +521,9 @@ def train_stage(a, st, wave_path, scale):
         history, best, best_epoch = ck["history"], ck["best"], ck["best_epoch"]
         best_state, bad_epochs, start_epoch = ck["best_state"], ck["bad_epochs"], ck["epoch"] + 1
         log(f"resumed from {ckpt_path} at epoch {start_epoch}")
-    elif a.resume:
-        log(f"--resume given but {ckpt_path} not found; starting fresh")
 
     # ---------------------------------------------------------------- train loop
     t_start = time.time()
-    if bad_epochs >= a.patience or start_epoch > a.epochs:
-        log("training already finished in the checkpoint; going straight to evaluation")
     for epoch in range(start_epoch, a.epochs + 1):
         if bad_epochs >= a.patience:
             break
@@ -518,109 +570,126 @@ def train_stage(a, st, wave_path, scale):
 
     model.load_state_dict(best_state)
     hist = pd.DataFrame(history)
-    log(f"\nbest epoch: {best_epoch} (selection criterion) | training time this run {time.time() - t_start:.0f} s")
+    log(f"\nbest epoch: {best_epoch} | training time {time.time() - t_start:.0f} s")
 
-    # ---------------------------------------------------------------- validation
+    # ---------------------------------------------------------------- validation & test
     s_val = predict_logits(model, loaders["val"])
     auc_val = report("VALIDATION", y_val, s_val)
     _, thr_val = sig_eff_at(y_val, s_val, a.target_bkg_eff)
     if not np.isfinite(thr_val):
         thr_val = float(s_val[y_val == 0].max()) + 1e-6
-        log("WARNING: val has too few bkg events for this target; using the highest bkg logit as threshold")
-    log(f"\nthreshold (logit) for bkg eff {a.target_bkg_eff:g}: {thr_val:.4f}")
 
-    # ---------------------------------------------------------------- test (used only here)
     y_te = datasets["test"].labels
     s_te = predict_logits(model, loaders["test"])
-    auc_te = report("TEST", y_te, s_te)
+    auc_te = report("TEST (signal window)", y_te, s_te)
 
-    te = st.loc[split_idx["test"]].assign(logit=s_te)
-    te["passed"] = te["logit"] >= thr_val
-    bkg_eff_te = float(te.loc[te["label"] == 0, "passed"].mean())
-    sig_eff_te = float(te.loc[te["label"] == 1, "passed"].mean())
-    n_sig_te = int((te["label"] == 1).sum())
-    sig_err = float(np.sqrt(sig_eff_te * (1 - sig_eff_te) / n_sig_te))
-    log(f"\nAt the validation threshold: bkg eff = {bkg_eff_te:.4g}, sig eff = {sig_eff_te:.4g} +- {sig_err:.4f} (binomial)")
+    # Evaluate test set on the noise-only window [0, 500)
+    ds_test_noise = PAWaveDataset(wave_path, split_idx["test"], y_te, a.noise_start, a.noise_end)
+    loader_test_noise = make_loader(ds_test_noise, False)
+    s_te_noise = predict_logits(model, loader_test_noise)
 
-    bdt_path = a.model_dir / "bdt_baseline_meta.json"
-    if bdt_path.exists():
-        bdt = json.loads(bdt_path.read_text())
-        cmp_ = pd.DataFrame({
-            "BDT": [bdt["metrics_test"]["auc"], bdt["test_bkg_eff_at_threshold"], bdt["test_sig_eff_at_threshold"]],
-            "CNN M1": [auc_te, bkg_eff_te, sig_eff_te],
-        }, index=["test ROC AUC", "test bkg eff at val threshold", "test sig eff at val threshold"])
-        log("\nCNN vs BDT (test set):")
-        log(cmp_.round(4).to_string())
-        if bdt.get("target_bkg_eff") != a.target_bkg_eff:
-            log(f"NOTE: BDT used target_bkg_eff={bdt.get('target_bkg_eff')} but CNN uses {a.target_bkg_eff}; "
-                "set them equal for a fair comparison.")
-        log(f"\nM1 check: CNN sig eff - BDT sig eff = {sig_eff_te - bdt['test_sig_eff_at_threshold']:+.4f} "
-            f"(statistical error ~ {sig_err:.4f}; compare at similar realized bkg eff)")
-    else:
-        log(f"\n{bdt_path} not found; run the BDT notebook to enable the comparison.")
+    # Split scores by class for the 3 diagnostic comparisons
+    data_sig_win = s_te[y_te == 0]
+    sim_sig_win = s_te[y_te == 1]
+    data_noise_win = s_te_noise[y_te == 0]
+    sim_noise_win = s_te_noise[y_te == 1]
 
-    eff_lgE = (te[te["label"] == 1].dropna(subset=["lgE"]).groupby("lgE")["passed"].agg(["mean", "size"])
-               .rename(columns={"mean": "sig_eff", "size": "n_events"}))
-    eff_lgE["err"] = np.sqrt(eff_lgE["sig_eff"] * (1 - eff_lgE["sig_eff"]) / eff_lgE["n_events"])
-    log("\nsignal efficiency vs lgE (test):")
-    log(eff_lgE.round(4).to_string())
+    auc_data_vs_sim_sig = float(roc_auc_score(
+        np.concatenate([np.zeros(len(data_sig_win)), np.ones(len(sim_sig_win))]),
+        np.concatenate([data_sig_win, sim_sig_win]),
+    ))
+    auc_sim_noise_vs_sig = float(roc_auc_score(
+        np.concatenate([np.zeros(len(sim_noise_win)), np.ones(len(sim_sig_win))]),
+        np.concatenate([sim_noise_win, sim_sig_win]),
+    ))
+    auc_data_vs_sim_noise = float(roc_auc_score(
+        np.concatenate([np.zeros(len(data_noise_win)), np.ones(len(sim_noise_win))]),
+        np.concatenate([data_noise_win, sim_noise_win]),
+    ))
 
-    # ---------------------------------------------------------------- plots
-    fig, ax = plt.subplots(2, 2, figsize=(13, 9))
-    ax[0, 0].plot(hist["epoch"], hist["train_loss"], label="train loss")
-    ax[0, 0].set(xlabel="epoch", ylabel="weighted BCE", title="Training loss")
-    ax2 = ax[0, 0].twinx()
-    ax2.plot(hist["epoch"], hist["val_auc"], "C1", label="val AUC")
-    ax2.plot(hist["epoch"], hist["val_sig_eff"], "C2", label=f"val sig eff @ {a.target_bkg_eff:g}")
-    ax2.set_ylabel("validation")
-    ax[0, 0].legend(loc="center left")
-    ax2.legend(loc="center right")
+    log("\n--- Signal vs Noise / Data vs Sim Diagnostics (TEST SET) ---")
+    log(f"1) Data [{a.sample_start}-{a.sample_end}] vs Sim [{a.sample_start}-{a.sample_end}] AUC = {auc_data_vs_sim_sig:.4f}")
+    log(f"2) Sim  [{a.noise_start}-{a.noise_end}]   vs Sim [{a.sample_start}-{a.sample_end}] AUC = {auc_sim_noise_vs_sig:.4f}")
+    log(f"3) Data [{a.noise_start}-{a.noise_end}]   vs Sim [{a.noise_start}-{a.noise_end}]   AUC = {auc_data_vs_sim_noise:.4f}")
 
-    lo, hi = np.percentile(s_val, [0.1, 99.9])
+    # ---------------------------------------------------------------- 3-panel diagnostic plot
+    all_scores = np.concatenate([s_te, s_te_noise])
+    lo, hi = np.percentile(all_scores, [0.1, 99.9])
     bins = np.linspace(lo, hi, 100)
-    for lab, name in [(0, "background"), (1, "signal")]:
-        ax[0, 1].hist(s_val[y_val == lab], bins=bins, histtype="step", lw=2, density=True, label=f"{name} (val)")
-    ax[0, 1].axvline(thr_val, ls="--", c="k", lw=1, label="threshold")
-    ax[0, 1].set(yscale="log", xlabel="CNN logit", ylabel="density",
-                 title=f"Validation scores (samples {a.sample_start}-{a.sample_end})")
-    ax[0, 1].legend(fontsize=8)
 
-    for name, y, s in [("val", y_val, s_val), ("test", y_te, s_te)]:
-        f_, t_, _ = roc_curve(y, s)
-        ax[1, 0].plot(f_, t_, lw=2, label=f"{name}: AUC = {roc_auc_score(y, s):.4f}")
-    ax[1, 0].set(xscale="log", xlim=(1 / max((y_te == 0).sum(), 10), 1), ylim=(0, 1.02),
-                 xlabel="background efficiency", ylabel="signal efficiency", title="ROC")
-    ax[1, 0].grid(alpha=0.3, which="both")
-    ax[1, 0].legend()
+    fig, axes = plt.subplots(1, 3, figsize=(17, 5), sharey=True)
 
-    if len(eff_lgE):
-        ax[1, 1].errorbar(eff_lgE.index, eff_lgE["sig_eff"], yerr=eff_lgE["err"], fmt="o-", capsize=3)
-    ax[1, 1].set(xlabel="lg(E / eV)", ylabel="signal efficiency", ylim=(0, 1.02),
-                 title=f"Test: sig eff vs energy (bkg eff ~ {a.target_bkg_eff:g})")
-    ax[1, 1].grid(alpha=0.3)
+    # 1. Data 500-1000 vs Sim 500-1000
+    axes[0].hist(data_sig_win, bins=bins, histtype="step", lw=2, density=True,
+                 label=f"Data ({a.sample_start}-{a.sample_end})")
+    axes[0].hist(sim_sig_win, bins=bins, histtype="step", lw=2, density=True,
+                 label=f"Sim ({a.sample_start}-{a.sample_end})")
+    axes[0].axvline(thr_val, ls="--", c="k", lw=1, label="val threshold")
+    axes[0].set(yscale="log", xlabel="CNN logit", ylabel="density",
+                title=f"1. Data vs Sim ({a.sample_start}-{a.sample_end})\nAUC = {auc_data_vs_sim_sig:.4f}")
+    axes[0].legend(fontsize=8)
+    axes[0].grid(alpha=0.25)
+
+    # 2. Sim 0-500 vs Sim 500-1000
+    axes[1].hist(sim_noise_win, bins=bins, histtype="step", lw=2, density=True,
+                 label=f"Sim ({a.noise_start}-{a.noise_end}) [noise]")
+    axes[1].hist(sim_sig_win, bins=bins, histtype="step", lw=2, density=True,
+                 label=f"Sim ({a.sample_start}-{a.sample_end}) [signal]")
+    axes[1].axvline(thr_val, ls="--", c="k", lw=1, label="val threshold")
+    axes[1].set(yscale="log", xlabel="CNN logit",
+                title=f"2. Sim ({a.noise_start}-{a.noise_end}) vs Sim ({a.sample_start}-{a.sample_end})\nAUC = {auc_sim_noise_vs_sig:.4f}")
+    axes[1].legend(fontsize=8)
+    axes[1].grid(alpha=0.25)
+
+    # 3. Data 0-500 vs Sim 0-500
+    axes[2].hist(data_noise_win, bins=bins, histtype="step", lw=2, density=True,
+                 label=f"Data ({a.noise_start}-{a.noise_end})")
+    axes[2].hist(sim_noise_win, bins=bins, histtype="step", lw=2, density=True,
+                 label=f"Sim ({a.noise_start}-{a.noise_end})")
+    axes[2].axvline(thr_val, ls="--", c="k", lw=1, label="val threshold")
+    axes[2].set(yscale="log", xlabel="CNN logit",
+                title=f"3. Data vs Sim ({a.noise_start}-{a.noise_end}) [noise-only]\nAUC = {auc_data_vs_sim_noise:.4f}")
+    axes[2].legend(fontsize=8)
+    axes[2].grid(alpha=0.25)
+
+    fig.suptitle(f"Test Set CNN Validation Score Diagnostics (trained on {a.sample_start}-{a.sample_end})", fontsize=12)
     fig.tight_layout()
-    fig.savefig(a.out_dir / "summary.png", dpi=120)
+    fig.savefig(a.out_dir / "test_validation_diagnostics.png", dpi=130)
     plt.close(fig)
 
+    # Ensure sample waveform plot with marked regions is also written to out_dir
+    wave = np.load(wave_path, mmap_mode="r")
+    plot_sample_waveforms_with_regions(st, wave, a, a.out_dir / "sample_waveforms_regions.png")
+
     # ---------------------------------------------------------------- save
+    te = st.loc[split_idx["test"]].assign(logit_sig_win=s_te, logit_noise_win=s_te_noise)
+    te["passed"] = te["logit_sig_win"] >= thr_val
+    bkg_eff_te = float(te.loc[te["label"] == 0, "passed"].mean())
+    sig_eff_te = float(te.loc[te["label"] == 1, "passed"].mean())
+
     torch.save({"state_dict": best_state, "scale": np.asarray(scale).tolist(), "channels": a.channels,
                 "n_samples": n_win, "window": [a.sample_start, a.sample_end], "polarity_flip": False,
                 "arch": {"widths": [32, 64, 128, 128], "stem_k": 15, "k": 7, "dropout": a.dropout}},
                a.out_dir / "cnn_m1_best.pt")
     hist.to_csv(a.out_dir / "history.csv", index=False)
-    for name, part, s in [("val", st.loc[split_idx["val"]], s_val), ("test", st.loc[split_idx["test"]], s_te)]:
-        part.assign(logit=s)[["file", "event_index", "source_type", "label", "split", "logit"]].to_csv(
-            a.out_dir / f"predictions_{name}.csv.gz", index=False)
+    te[["file", "event_index", "source_type", "label", "split", "logit_sig_win", "logit_noise_win"]].to_csv(
+        a.out_dir / "predictions_test.csv.gz", index=False)
     meta = {
         "debug": a.debug, "seed": a.seed, "channels": a.channels,
-        "window": [a.sample_start, a.sample_end], "polarity_flip": False, "target_bkg_eff": a.target_bkg_eff,
-        "threshold_logit_from_val": float(thr_val), "val_auc": auc_val, "test_auc": auc_te,
-        "test_bkg_eff_at_threshold": bkg_eff_te, "test_sig_eff_at_threshold": sig_eff_te,
+        "train_window": [a.sample_start, a.sample_end],
+        "noise_window": [a.noise_start, a.noise_end],
+        "target_bkg_eff": a.target_bkg_eff,
+        "threshold_logit_from_val": float(thr_val),
+        "val_auc": auc_val,
+        "test_auc_data_vs_sim_sig_win": auc_data_vs_sim_sig,
+        "test_auc_sim_noise_vs_sim_sig": auc_sim_noise_vs_sig,
+        "test_auc_data_vs_sim_noise_win": auc_data_vs_sim_noise,
+        "test_bkg_eff_at_threshold": bkg_eff_te,
+        "test_sig_eff_at_threshold": sig_eff_te,
         "best_epoch": best_epoch,
-        "hyperparams": {"batch_size": a.batch_size, "epochs_run": len(hist), "lr": a.lr,
-                        "weight_decay": a.weight_decay, "dropout": a.dropout, "max_shift": a.max_shift,
-                        "amp_jitter": a.amp_jitter},
-        "data_dir": str(a.data_dir), "sim_dir": str(a.sim_dir),
+        "data_dir": str(a.data_dir),
+        "ft_dir": str(a.ft_dir) if a.ft_dir else None,
+        "sim_dir": str(a.sim_dir),
     }
     (a.out_dir / "cnn_m1_meta.json").write_text(json.dumps(meta, indent=2))
     log("saved to", a.out_dir)
@@ -641,9 +710,8 @@ def main(argv=None):
     if a.stage in ("preflight", "train", "all"):
         info = cache_status(st, a.cache_dir, a.channels)
         if info is None:
-            raise SystemExit(f"No valid cache in {a.cache_dir} for this split table / data / channel list "
-                             "(missing, or the shards changed). Run with --stage cache first.")
-        if a.stage == "preflight" or (a.stage == "train" and not (a.out_dir / "preflight_examples.png").exists()):
+            raise SystemExit(f"No valid cache in {a.cache_dir} for this dataset/config. Run --stage cache first.")
+        if a.stage == "preflight":
             preflight(st, info[0], a)
 
     if a.stage in ("train", "all"):
