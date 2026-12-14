@@ -51,6 +51,6 @@ print("torch", torch.__version__, "| cuda available:", torch.cuda.is_available()
 assert torch.cuda.is_available(), "No CUDA device visible: check the partition / GPU request and that ts_ml has a CUDA build of torch"
 PYCHECK
 
-python -u "$SCRIPT_DIR/train_cnn_m1.py" --stage train ${TRAIN_ARGS:-}
+python -u "$SCRIPT_DIR/train_cnn_m1_coral.py" --stage train ${TRAIN_ARGS:-}
 
 echo "finished: $(date)"

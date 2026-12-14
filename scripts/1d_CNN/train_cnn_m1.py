@@ -1,9 +1,14 @@
 #!/usr/bin/env python
 """CNN M1: 4-channel phased-array waveform classifier.
 
-Supports combining LT data (source_type=0) and Forced Trigger data (source_type=2)
-as noise (label=0), trained on the signal region [500, 1000) by default, with
-post-training diagnostic plots comparing signal [500, 1000) vs noise [0, 500) windows.
+Training set:
+  - Positive (label=1): all training Sim [sample_start, sample_end)
+  - Negative (label=0): all training Sim [noise_start, noise_end)  (1 - neg_data_frac)
+                      + sampled training LT data [sample_start, sample_end) (neg_data_frac)
+
+Validation / Test:
+  - Standard Data vs Sim on [sample_start, sample_end), plus the 3-panel diagnostic plot
+    comparing [sample_start, sample_end) and [noise_start, noise_end).
 """
 import os
 
@@ -42,7 +47,7 @@ def parse_args(argv=None):
     p.add_argument("--stage", choices=["cache", "preflight", "train", "all"], default="all")
     p.add_argument("--root", type=Path, default=Path(DEFAULT_ROOT))
     p.add_argument("--data-dir", type=Path, default=None, help="LT data dir (default: <root>/ml_dataset/data/station23_2022_LT)")
-    p.add_argument("--ft-dir", type=Path, default=None, help="Optional forced-trigger data dir to include as noise (label=0)")
+    p.add_argument("--ft-dir", type=Path, default=None, help="Optional forced-trigger data dir")
     p.add_argument("--sim-dir", type=Path, default=None, help="Sim dir (default: <root>/ml_dataset/sim/nc_cr_proxy_full_set_new_with_cwfilter)")
     p.add_argument("--model-dir", type=Path, default=None, help="default: <root>/models_newsim_filtered (holds split_table.csv.gz)")
     p.add_argument("--cache-dir", type=Path, default=None, help="default: <root>/ml_dataset/cache/pa4_newsim3")
@@ -55,10 +60,13 @@ def parse_args(argv=None):
     p.add_argument("--weight-decay", type=float, default=1e-2)
     p.add_argument("--patience", type=int, default=8)
     p.add_argument("--dropout", type=float, default=0.3)
-    p.add_argument("--sample-start", type=int, default=500, help="first sample (inclusive) of training/signal window")
-    p.add_argument("--sample-end", type=int, default=1000, help="last sample (exclusive) of training/signal window")
-    p.add_argument("--noise-start", type=int, default=0, help="first sample (inclusive) of noise-only diagnostic window")
-    p.add_argument("--noise-end", type=int, default=500, help="last sample (exclusive) of noise-only diagnostic window")
+    p.add_argument("--sample-start", type=int, default=500, help="first sample (inclusive) of signal/training window")
+    p.add_argument("--sample-end", type=int, default=1000, help="last sample (exclusive) of signal/training window")
+    p.add_argument("--noise-start", type=int, default=0, help="first sample (inclusive) of noise-only window")
+    p.add_argument("--noise-end", type=int, default=500, help="last sample (exclusive) of noise-only window")
+    p.add_argument("--neg-data-frac", type=float, default=0.15,
+                   help="fraction of negative training set from real LT [sample_start, sample_end); "
+                        "remaining (1 - f) is all training Sim [noise_start, noise_end). Must be in [0, 1).")
     p.add_argument("--max-shift", type=int, default=100,
                    help="augmentation: joint circular time shift inside the window, +- samples (0 = off)")
     p.add_argument("--amp-jitter", type=float, default=0.05, help="augmentation: joint gain jitter, +- fraction")
@@ -76,6 +84,10 @@ def parse_args(argv=None):
             p.error(f"need 0 <= {name}-start < {name}-end <= {N_SAMPLES}, got {s}, {e}")
         if e - s < 64:
             p.error(f"{name} window must be at least 64 samples long")
+    if (a.sample_end - a.sample_start) != (a.noise_end - a.noise_start):
+        p.error("signal window length and noise window length must match so batches have uniform length")
+    if not (0.0 <= a.neg_data_frac < 1.0):
+        p.error(f"--neg-data-frac must be in [0, 1), got {a.neg_data_frac}")
 
     a.full_window = (a.sample_start == 0 and a.sample_end == N_SAMPLES)
     user_out_dir = a.out_dir is not None
@@ -93,6 +105,8 @@ def parse_args(argv=None):
         a.cache_workers = max(min(a.n_cpus, 16), 1)
     if not user_out_dir:
         suffix = f"_w{a.sample_start}-{a.sample_end}" if not a.full_window else ""
+        pct = int(round(a.neg_data_frac * 100))
+        suffix += f"_simneg_lt{pct}pct"
         if a.ft_dir is not None:
             suffix += "_LT_FT"
         if suffix:
@@ -408,8 +422,11 @@ def train_stage(a, st, wave_path, scale):
 
     class PAWaveDataset(Dataset):
         def __init__(self, path, rows, labels, t0, t1):
-            self.path, self.rows, self.labels = str(path), np.asarray(rows), np.asarray(labels, np.float32)
-            self.t0, self.t1 = t0, t1
+            self.path = str(path)
+            self.rows = np.asarray(rows, dtype=np.int64)
+            self.labels = np.asarray(labels, dtype=np.float32)
+            self.t0 = np.broadcast_to(np.asarray(t0, dtype=np.int64), self.rows.shape).copy()
+            self.t1 = np.broadcast_to(np.asarray(t1, dtype=np.int64), self.rows.shape).copy()
             self._mm = None
 
         def __len__(self):
@@ -418,7 +435,7 @@ def train_stage(a, st, wave_path, scale):
         def __getitem__(self, i):
             if self._mm is None:
                 self._mm = np.load(self.path, mmap_mode="r")
-            x = np.asarray(self._mm[self.rows[i], :, self.t0:self.t1], dtype=np.float32)
+            x = np.asarray(self._mm[self.rows[i], :, self.t0[i]:self.t1[i]], dtype=np.float32)
             return torch.from_numpy(x), torch.tensor(self.labels[i])
 
     class ResBlock(nn.Module):
@@ -478,9 +495,54 @@ def train_stage(a, st, wave_path, scale):
     # ---------------------------------------------------------------- data
     split_idx = {s: st.index[st["split"] == s].to_numpy() for s in ("train", "val", "test")}
     n_win = a.sample_end - a.sample_start
-    log(f"training window: samples [{a.sample_start}, {a.sample_end}) = {n_win} samples | out dir: {a.out_dir}")
-    datasets = {s: PAWaveDataset(wave_path, idx, st.loc[idx, "label"].to_numpy(), a.sample_start, a.sample_end)
-                for s, idx in split_idx.items()}
+
+    # Build mixed training set:
+    #   Pos (label=1): all training Sim [sample_start, sample_end)
+    #   Neg (label=0): all training Sim [noise_start, noise_end) + (f / (1-f)) * N_sim real LT [sample_start, sample_end)
+    rng = np.random.default_rng(a.seed)
+    tr_sim_idx = st.index[(st["split"] == "train") & (st["source_type"] == 1)].to_numpy()
+    tr_lt_pool = st.index[(st["split"] == "train") & (st["source_type"] == 0)].to_numpy()
+    n_sim_tr = len(tr_sim_idx)
+    if n_sim_tr == 0:
+        raise ValueError("No training simulation events (source_type == 1) found.")
+
+    n_lt_target = int(round(n_sim_tr * (a.neg_data_frac / (1.0 - a.neg_data_frac)))) if a.neg_data_frac > 0 else 0
+    if n_lt_target > len(tr_lt_pool):
+        log(f"WARNING: requested {n_lt_target:,} LT events for --neg-data-frac={a.neg_data_frac:.3f}, "
+            f"but only {len(tr_lt_pool):,} available; using all available LT events.")
+        n_lt_target = len(tr_lt_pool)
+    tr_lt_idx = np.sort(rng.choice(tr_lt_pool, size=n_lt_target, replace=False)) if n_lt_target > 0 else np.empty(0, np.int64)
+
+    tr_rows = np.concatenate([tr_sim_idx, tr_sim_idx, tr_lt_idx])
+    tr_labels = np.concatenate([
+        np.ones(n_sim_tr, dtype=np.float32),
+        np.zeros(n_sim_tr, dtype=np.float32),
+        np.zeros(len(tr_lt_idx), dtype=np.float32),
+    ])
+    tr_t0 = np.concatenate([
+        np.full(n_sim_tr, a.sample_start, dtype=np.int64),
+        np.full(n_sim_tr, a.noise_start, dtype=np.int64),
+        np.full(len(tr_lt_idx), a.sample_start, dtype=np.int64),
+    ])
+    tr_t1 = np.concatenate([
+        np.full(n_sim_tr, a.sample_end, dtype=np.int64),
+        np.full(n_sim_tr, a.noise_end, dtype=np.int64),
+        np.full(len(tr_lt_idx), a.sample_end, dtype=np.int64),
+    ])
+
+    actual_lt_frac = len(tr_lt_idx) / (n_sim_tr + len(tr_lt_idx))
+    log(f"training composition | window length={n_win} | out dir: {a.out_dir}")
+    log(f"  Pos (label=1): {n_sim_tr:,} Sim [{a.sample_start}, {a.sample_end})")
+    log(f"  Neg (label=0): {n_sim_tr:,} Sim [{a.noise_start}, {a.noise_end}) ({1 - actual_lt_frac:.2%}) "
+        f"+ {len(tr_lt_idx):,} LT [{a.sample_start}, {a.sample_end}) ({actual_lt_frac:.2%})")
+
+    datasets = {
+        "train": PAWaveDataset(wave_path, tr_rows, tr_labels, tr_t0, tr_t1),
+        "val": PAWaveDataset(wave_path, split_idx["val"], st.loc[split_idx["val"], "label"].to_numpy(),
+                             a.sample_start, a.sample_end),
+        "test": PAWaveDataset(wave_path, split_idx["test"], st.loc[split_idx["test"], "label"].to_numpy(),
+                              a.sample_start, a.sample_end),
+    }
     for s, d in datasets.items():
         if len(np.unique(d.labels)) < 2:
             raise ValueError(f"{s} split has fewer than two classes")
@@ -583,7 +645,7 @@ def train_stage(a, st, wave_path, scale):
     s_te = predict_logits(model, loaders["test"])
     auc_te = report("TEST (signal window)", y_te, s_te)
 
-    # Evaluate test set on the noise-only window [0, 500)
+    # Evaluate test set on the noise-only window [noise_start, noise_end)
     ds_test_noise = PAWaveDataset(wave_path, split_idx["test"], y_te, a.noise_start, a.noise_end)
     loader_test_noise = make_loader(ds_test_noise, False)
     s_te_noise = predict_logits(model, loader_test_noise)
@@ -652,12 +714,15 @@ def train_stage(a, st, wave_path, scale):
     axes[2].legend(fontsize=8)
     axes[2].grid(alpha=0.25)
 
-    fig.suptitle(f"Test Set CNN Validation Score Diagnostics (trained on {a.sample_start}-{a.sample_end})", fontsize=12)
+    fig.suptitle(
+        f"Test Set CNN Validation Score Diagnostics "
+        f"(Pos: Sim {a.sample_start}-{a.sample_end} | Neg: {1 - actual_lt_frac:.0%} Sim {a.noise_start}-{a.noise_end} + {actual_lt_frac:.0%} LT {a.sample_start}-{a.sample_end})",
+        fontsize=11,
+    )
     fig.tight_layout()
     fig.savefig(a.out_dir / "test_validation_diagnostics.png", dpi=130)
     plt.close(fig)
 
-    # Ensure sample waveform plot with marked regions is also written to out_dir
     wave = np.load(wave_path, mmap_mode="r")
     plot_sample_waveforms_with_regions(st, wave, a, a.out_dir / "sample_waveforms_regions.png")
 
@@ -669,6 +734,7 @@ def train_stage(a, st, wave_path, scale):
 
     torch.save({"state_dict": best_state, "scale": np.asarray(scale).tolist(), "channels": a.channels,
                 "n_samples": n_win, "window": [a.sample_start, a.sample_end], "polarity_flip": False,
+                "neg_data_frac": a.neg_data_frac,
                 "arch": {"widths": [32, 64, 128, 128], "stem_k": 15, "k": 7, "dropout": a.dropout}},
                a.out_dir / "cnn_m1_best.pt")
     hist.to_csv(a.out_dir / "history.csv", index=False)
@@ -678,6 +744,11 @@ def train_stage(a, st, wave_path, scale):
         "debug": a.debug, "seed": a.seed, "channels": a.channels,
         "train_window": [a.sample_start, a.sample_end],
         "noise_window": [a.noise_start, a.noise_end],
+        "neg_data_frac_requested": a.neg_data_frac,
+        "neg_data_frac_actual": actual_lt_frac,
+        "n_train_pos_sim": int(n_sim_tr),
+        "n_train_neg_sim": int(n_sim_tr),
+        "n_train_neg_lt": int(len(tr_lt_idx)),
         "target_bkg_eff": a.target_bkg_eff,
         "threshold_logit_from_val": float(thr_val),
         "val_auc": auc_val,
